@@ -1,0 +1,9 @@
+# Wyniki wyszukiwań i lokalna baza
+wyniki/
+articles.db
+articles.db-journal
+
+# Klucze API
+.env
+
+__pycache__/
