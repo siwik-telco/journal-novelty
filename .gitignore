@@ -1,9 +1,12 @@
-# Wyniki wyszukiwań i lokalna baza
-wyniki/
+# Search results and local database
+results/
 articles.db
 articles.db-journal
 
-# Klucze API
+# Output of the earlier Polish version
+wyniki/
+
+# API keys
 .env
 
 __pycache__/

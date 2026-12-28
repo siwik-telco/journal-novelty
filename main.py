@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Monitor nowych artykułów do systematycznego przeglądu literatury.
+"""New-article monitor for systematic literature reviews.
 
-Przeszukuje IEEE Xplore, Scopus, Web of Science, ScienceDirect, SpringerLink
-i Google Scholar. Każdy artykuł trafia do bazy articles.db tylko raz, a nowe
-pozycje z danego uruchomienia są zapisywane w folderze wyniki/ (CSV + RIS).
+Searches IEEE Xplore, Scopus, Web of Science, ScienceDirect, SpringerLink,
+Google Scholar and OpenAlex. Each article is stored in articles.db only once,
+and the new ones from each run are saved in the results/ folder (CSV + RIS).
 
-    python3 main.py                      nowe artykuły od ostatniego uruchomienia
-    python3 main.py --od 2026-01-01      wyszukiwanie od podanej daty
-    python3 main.py --konferencje        także materiały konferencyjne
-    python3 main.py --import plik.ris    wyniki wyeksportowane ręcznie ze strony bazy
-    python3 main.py --wszystkie          eksport całej bazy, bez wyszukiwania
+    python3 main.py                      new articles since the last run
+    python3 main.py --since 2026-01-01   search from the given date
+    python3 main.py --conferences        include conference papers
+    python3 main.py --import file.ris    results exported by hand from a database's website
+    python3 main.py --export-all         export the whole database, without searching
 
-Klucze API nie są konieczne. Bez nich program korzysta z OpenAlex (wszyscy
-wydawcy) i Crossref (IEEE, ScienceDirect, SpringerLink), a wyniki ze Scopus,
-Web of Science i Google Scholar można dołączyć przez --import. Klucze, jeśli
-je masz, wpisz do pliku .env (wzór: .env.example).
+API keys are optional. Without them the program uses OpenAlex (all publishers)
+and Crossref (IEEE, ScienceDirect, SpringerLink), and results from Scopus,
+Web of Science and Google Scholar can be added with --import. If you have keys,
+put them in a .env file (template: .env.example).
 """
 
 import argparse
@@ -35,400 +35,404 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-# ---------------------------------------------------------------- USTAWIENIA
+# ------------------------------------------------------------------ SETTINGS
 
-# "pewne"    - termin sam w sobie wskazuje na temat.
-# "niepewne" - termin wieloznaczny (RF = random forest, RIS = radiology
-#              information system...). W Scopus i WoS musi wystąpić razem
-#              z terminem z KONTEKST; w pozostałych bazach artykuł bez
-#              kontekstu zostaje, ale z oznaczeniem "do sprawdzenia".
-SLOWA_KLUCZOWE = {
-    "RF": {"niepewne": ["RF", "radio frequency", "radiofrequency"]},
-    "antennas": {"pewne": ["antenna", "antennas"]},
-    "4G": {"niepewne": ["4G"]},
-    "5G": {"pewne": ["5G"]},
-    "LTE": {"niepewne": ["LTE", "long term evolution"]},
-    "6G": {"pewne": ["6G"]},
+# "strong"    - the term indicates the topic on its own.
+# "ambiguous" - the term has other meanings (RF = random forest, RIS = radiology
+#               information system...). In Scopus, WoS and OpenAlex it must occur
+#               together with a CONTEXT term; in the other sources an article
+#               without context is kept, but marked "to check".
+KEYWORDS = {
+    "RF": {"ambiguous": ["RF", "radio frequency", "radiofrequency"]},
+    "antennas": {"strong": ["antenna", "antennas"]},
+    "4G": {"ambiguous": ["4G"]},
+    "5G": {"strong": ["5G"]},
+    "LTE": {"ambiguous": ["LTE", "long term evolution"]},
+    "6G": {"strong": ["6G"]},
     "wave propagation": {
-        "pewne": ["radio propagation", "radio wave propagation"],
-        "niepewne": ["wave propagation"],
+        "strong": ["radio propagation", "radio wave propagation"],
+        "ambiguous": ["wave propagation"],
     },
     "RIS": {
-        "pewne": [
+        "strong": [
             "reconfigurable intelligent surface",
             "reconfigurable intelligent surfaces",
             "intelligent reflecting surface",
             "intelligent reflecting surfaces",
         ],
-        "niepewne": ["RIS"],
+        "ambiguous": ["RIS"],
     },
 }
-KONTEKST = [
+CONTEXT = [
     "wireless", "antenna", "antennas", "5G", "6G", "MIMO", "mmWave",
     "millimeter wave", "microwave", "terahertz", "beamforming",
     "electromagnetic", "base station", "communication", "communications",
 ]
-# Dodatkowy kontekst rozpoznawany tylko lokalnie, w tytule i nazwie czasopisma.
-KONTEKST_LOKALNY = ["microwaves", "electromagnetics", "vehicular", "IoT", "internet of things"]
-# Frazy usuwane przed szukaniem słów kluczowych (rodamina 6G to barwnik).
-WYKLUCZ = re.compile(r"rhodamine[\s\-‐‑–]*6G", re.I)
+# Extra context recognised only locally, including in the journal name.
+LOCAL_CONTEXT = ["microwaves", "electromagnetics", "vehicular", "IoT", "internet of things"]
+# Phrases removed before looking for keywords (rhodamine 6G is a dye).
+EXCLUDE = re.compile(r"rhodamine[\s\-‐‑–]*6G", re.I)
 
-DNI_PIERWSZE = 30   # zakres pierwszego uruchomienia
-DNI_ZAKLADKA = 14   # cofnięcie przy kolejnych (bazy indeksują z opóźnieniem)
-DNI_ZAKLADKA_OPENALEX = 60  # filtruje po dacie publikacji, a nie dodania
-MAKS_REKORDOW = 20000   # limit na bazę w jednym uruchomieniu
-MAKS_STRON_SCHOLAR = 3  # na zapytanie; każda strona zużywa limit SerpAPI
+FIRST_RUN_DAYS = 30  # period covered by the first run
+OVERLAP_DAYS = 14    # step back on later runs (sources index with a delay)
+OPENALEX_OVERLAP_DAYS = 60  # it filters by publication date, not date added
+MAX_RECORDS = 20000    # limit per source in a single run
+MAX_SCHOLAR_PAGES = 3  # per query; each page uses up SerpAPI quota
 
 FOLDER = Path(__file__).resolve().parent
-BAZA = FOLDER / "articles.db"
-WYNIKI = FOLDER / "wyniki"
+DB_FILE = FOLDER / "articles.db"
+RESULTS = FOLDER / "results"
 
-# Strony redakcyjne czasopism, które pasują do słów kluczowych tylko nazwą.
-REDAKCYJNE = re.compile(
+# Journal front matter that matches the keywords only through the journal name.
+FRONT_MATTER = re.compile(
     r"^(table of contents|contents|front cover|back cover|cover|masthead|blank page)\b"
     r"|information for authors|publication information|society information"
     r"|editorial board|call for papers|institutional listings|\d+ withdrawn$", re.I)
 
-# ------------------------------------------------------------ SŁOWA KLUCZOWE
+# ------------------------------------------------------------------ KEYWORDS
 
 
-def terminy(rodzaj):
-    return [t for grupa in SLOWA_KLUCZOWE.values() for t in grupa.get(rodzaj, [])]
+def terms(kind):
+    return [t for group in KEYWORDS.values() for t in group.get(kind, [])]
 
 
-def wzorzec(lista):
-    """Skróty (RF, 5G) rozróżniają wielkość liter, pozostałe terminy nie."""
-    czesci = []
-    for t in lista:
+def build_pattern(term_list):
+    """Abbreviations (RF, 5G) are case-sensitive, other terms are not."""
+    parts = []
+    for t in term_list:
         if t.isupper():
-            przedrostek = "B?" if t[0].isdigit() else ""  # także "B5G"
-            czesci.append(przedrostek + re.escape(t))
+            prefix = "B?" if t[0].isdigit() else ""  # also "B5G"
+            parts.append(prefix + re.escape(t))
         else:
-            czesci.append("(?i:" + r"[\s\-‐‑–]+".join(map(re.escape, t.split())) + ")")
-    return re.compile(r"(?<!\w)(?:" + "|".join(czesci) + r")(?!\w)")
+            parts.append("(?i:" + r"[\s\-‐‑–]+".join(map(re.escape, t.split())) + ")")
+    return re.compile(r"(?<!\w)(?:" + "|".join(parts) + r")(?!\w)")
 
 
-WZORCE = {
-    nazwa: {r: wzorzec(lista) for r, lista in grupa.items() if lista}
-    for nazwa, grupa in SLOWA_KLUCZOWE.items()
+PATTERNS = {
+    name: {kind: build_pattern(term_list) for kind, term_list in group.items() if term_list}
+    for name, group in KEYWORDS.items()
 }
-WZORZEC_KONTEKST = wzorzec(KONTEKST + KONTEKST_LOKALNY)
+CONTEXT_PATTERN = build_pattern(CONTEXT + LOCAL_CONTEXT)
 
 
-def dopasuj(tekst, czasopismo=""):
-    """Zwraca (znalezione słowa kluczowe, czy dopasowanie jest pewne).
+def match_keywords(text, journal=""):
+    """Return (keywords found, whether the match is certain).
 
-    Nazwa czasopisma liczy się tylko jako kontekst, nie jako słowo kluczowe.
+    The journal name counts only as context, not as a keyword.
     """
-    tekst = WYKLUCZ.sub(" ", tekst)
-    znalezione, pewne = [], False
-    for nazwa, wzorce in WZORCE.items():
-        trafienia = [r for r, w in wzorce.items() if w.search(tekst)]
-        if trafienia:
-            znalezione.append(nazwa)
-            pewne = pewne or "pewne" in trafienia
-    return znalezione, pewne or bool(
-        znalezione and WZORZEC_KONTEKST.search(f"{tekst} {czasopismo}"))
+    text = EXCLUDE.sub(" ", text)
+    found, certain = [], False
+    for name, patterns in PATTERNS.items():
+        hits = [kind for kind, pattern in patterns.items() if pattern.search(text)]
+        if hits:
+            found.append(name)
+            certain = certain or "strong" in hits
+    return found, certain or bool(
+        found and CONTEXT_PATTERN.search(f"{text} {journal}"))
 
 
-def lub(lista):
-    return " OR ".join(f'"{t}"' if " " in t else t for t in lista)
+def join_or(term_list):
+    return " OR ".join(f'"{t}"' if " " in t else t for t in term_list)
 
 
-def zapytanie_z_kontekstem(pole):
-    """np. pole="TS=" -> TS=(pewne) OR (TS=(niepewne) AND TS=(kontekst))"""
-    return (f"({pole}({lub(terminy('pewne'))}) OR "
-            f"({pole}({lub(terminy('niepewne'))}) AND {pole}({lub(KONTEKST)})))")
+def query_with_context(field):
+    """e.g. field="TS=" -> TS=(strong) OR (TS=(ambiguous) AND TS=(context))"""
+    return (f"({field}({join_or(terms('strong'))}) OR "
+            f"({field}({join_or(terms('ambiguous'))}) AND {field}({join_or(CONTEXT)})))")
 
 
-def porcje(lista, maks_znakow, maks_terminow=8):
-    """Dzieli listę na zapytania OR mieszczące się w limitach danej bazy."""
-    wynik = [[]]
-    for t in lista:
-        if wynik[-1] and (len(wynik[-1]) >= maks_terminow
-                          or len(lub(wynik[-1] + [t])) > maks_znakow):
-            wynik.append([])
-        wynik[-1].append(t)
-    return [lub(p) for p in wynik if p]
+def split_queries(term_list, max_chars, max_terms=8):
+    """Split a list into OR queries that fit within a source's limits."""
+    chunks = [[]]
+    for t in term_list:
+        if chunks[-1] and (len(chunks[-1]) >= max_terms
+                           or len(join_or(chunks[-1] + [t])) > max_chars):
+            chunks.append([])
+        chunks[-1].append(t)
+    return [join_or(c) for c in chunks if c]
 
 
 # ---------------------------------------------------------------------- HTTP
 
 
-def wczytaj_env():
-    plik = FOLDER / ".env"
-    if plik.exists():
-        for linia in plik.read_text(encoding="utf-8").splitlines():
-            linia = linia.strip()
-            if linia and not linia.startswith("#") and "=" in linia:
-                k, v = linia.split("=", 1)
+def load_env():
+    env_file = FOLDER / ".env"
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
                 os.environ.setdefault(k.strip(), v.strip().strip("\"'"))
 
 
-def klucz(nazwa):
-    return os.environ.get(nazwa, "").strip()
+def api_key(name):
+    return os.environ.get(name, "").strip()
 
 
-NAZWY_KLUCZY = ["IEEE_API_KEY", "ELSEVIER_API_KEY", "ELSEVIER_INSTTOKEN",
-                "WOS_API_KEY", "SPRINGER_API_KEY", "SERPAPI_KEY", "OPENALEX_API_KEY"]
+KEY_NAMES = ["IEEE_API_KEY", "ELSEVIER_API_KEY", "ELSEVIER_INSTTOKEN",
+             "WOS_API_KEY", "SPRINGER_API_KEY", "SERPAPI_KEY", "OPENALEX_API_KEY"]
 
 
-def bez_kluczy(tekst):
-    for n in NAZWY_KLUCZY:
-        if klucz(n):
-            tekst = tekst.replace(klucz(n), "***")
-    return tekst
+def hide_keys(text):
+    for name in KEY_NAMES:
+        if api_key(name):
+            text = text.replace(api_key(name), "***")
+    return text
 
 
-def kontekst_ssl():
+def create_ssl_context():
     ctx = ssl.create_default_context()
-    # Python z python.org na macOS bywa bez certyfikatów: użyj systemowych.
+    # Python from python.org on macOS may lack certificates: use the system ones.
     if not ctx.cert_store_stats()["x509_ca"] and Path("/etc/ssl/cert.pem").exists():
         ctx.load_verify_locations("/etc/ssl/cert.pem")
     return ctx
 
 
-SSL_CTX = kontekst_ssl()
+SSL_CTX = create_ssl_context()
 
 
-class BladBazy(Exception):
+class SourceError(Exception):
     pass
 
 
-def pobierz(url, params=None, naglowki=None, dane=None):
-    """Zapytanie HTTP zwracające JSON; ponawia przy błędach przejściowych."""
+def fetch_json(url, params=None, headers=None, body=None):
+    """Make an HTTP request that returns JSON; retry on temporary errors."""
     if params:
         url += "?" + urllib.parse.urlencode(params)
-    naglowki = {"Accept": "application/json", "User-Agent": "literature-monitor/1.0",
-                **(naglowki or {})}
-    tresc = None
-    if dane is not None:
-        tresc = json.dumps(dane).encode()
-        naglowki["Content-Type"] = "application/json"
-    for proba in range(3):
-        czekaj = 3 * (proba + 1)
+    headers = {"Accept": "application/json", "User-Agent": "literature-monitor/1.0",
+               **(headers or {})}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    for attempt in range(3):
+        wait = 3 * (attempt + 1)
         try:
-            zap = urllib.request.Request(url, tresc, naglowki,
-                                         method="PUT" if tresc else "GET")
-            with urllib.request.urlopen(zap, timeout=60, context=SSL_CTX) as odp:
-                return json.load(odp)
+            request = urllib.request.Request(url, data, headers,
+                                             method="PUT" if data else "GET")
+            with urllib.request.urlopen(request, timeout=60, context=SSL_CTX) as response:
+                return json.load(response)
         except urllib.error.HTTPError as e:
-            opis = re.sub(r"<[^>]+>|\s+", " ", e.read().decode("utf-8", "replace"))
-            blad = f"HTTP {e.code}: {' '.join(opis.split())[:200]}"
+            details = re.sub(r"<[^>]+>|\s+", " ", e.read().decode("utf-8", "replace"))
+            error = f"HTTP {e.code}: {' '.join(details.split())[:200]}"
             if e.code != 429 and e.code < 500:
-                raise BladBazy(bez_kluczy(blad)) from None
-            po = e.headers.get("Retry-After", "")
-            if po.isdigit():
-                czekaj = min(int(po), 30)
-        except (OSError, ValueError) as e:  # brak sieci, timeout, zły JSON
-            blad = f"{type(e).__name__}: {e}"
-        if proba < 2:
-            time.sleep(czekaj)
-    raise BladBazy(bez_kluczy(blad))
+                raise SourceError(hide_keys(error)) from None
+            retry_after = e.headers.get("Retry-After", "")
+            if retry_after.isdigit():
+                wait = min(int(retry_after), 30)
+        except (OSError, ValueError) as e:  # no network, timeout, invalid JSON
+            error = f"{type(e).__name__}: {e}"
+        if attempt < 2:
+            time.sleep(wait)
+    raise SourceError(hide_keys(error))
 
 
-# --------------------------------------------------------------------- BAZY
-# Każda funkcja jest generatorem rekordów. W słowniku `info` zapisuje użyte
-# zapytanie i liczbę trafień podaną przez bazę (potrzebne do diagramu PRISMA).
+# ------------------------------------------------------------------- SOURCES
+# Each function is a generator of records. In the `info` dictionary it stores
+# the query used and the hit count reported by the source (for the PRISMA diagram).
 
 
-def czysc(tekst):
-    if isinstance(tekst, dict):      # Springer: {"h1": ..., "p": [...]}
-        tekst = " ".join(czysc(v) for v in tekst.values())
-    elif isinstance(tekst, list):
-        tekst = " ".join(czysc(v) for v in tekst)
-    tekst = re.sub(r"</?[A-Za-z][^>]*>", " ", html.unescape(str(tekst or "")))
-    return " ".join(tekst.split())
+def clean(text):
+    if isinstance(text, dict):      # Springer: {"h1": ..., "p": [...]}
+        text = " ".join(clean(v) for v in text.values())
+    elif isinstance(text, list):
+        text = " ".join(clean(v) for v in text)
+    text = re.sub(r"</?[A-Za-z][^>]*>", " ", html.unescape(str(text or "")))
+    return " ".join(text.split())
 
 
-def rekord(tytul, autorzy="", czasopismo="", data="", doi="", url="", abstrakt="",
-           slowa="", **reszta):
+def make_record(title, authors="", journal="", published="", doi="", url="", abstract="",
+                keywords="", **extra):
     doi = re.sub(r"^(https?://(dx\.)?doi\.org/|doi:)", "", (doi or "").strip(), flags=re.I).lower()
-    return {"tytul": czysc(tytul), "autorzy": czysc(autorzy),
-            "czasopismo": czysc(czasopismo), "data": str(data or ""), "doi": doi,
+    return {"title": clean(title), "authors": clean(authors),
+            "journal": clean(journal), "date": str(published or ""), "doi": doi,
             "url": url or (f"https://doi.org/{doi}" if doi else ""),
-            "abstrakt": czysc(abstrakt), "slowa_autora": czysc(slowa), **reszta}
+            "abstract": clean(abstract), "author_keywords": clean(keywords), **extra}
 
 
-def ieee(od, do, konferencje, info):
-    info["zapytanie"] = lub(terminy("pewne") + terminy("niepewne"))
-    pomijane = {"Books", "Courses", "Standards"} | (set() if konferencje else {"Conferences"})
+def ieee(since, until, conferences, info):
+    info["query"] = join_or(terms("strong") + terms("ambiguous"))
+    skipped = {"Books", "Courses", "Standards"} | (set() if conferences else {"Conferences"})
     start = 1
     while True:
-        d = pobierz("https://ieeexploreapi.ieee.org/api/v1/search/articles", {
-            "querytext": f"({info['zapytanie']})", "start_date": f"{od:%Y%m%d}",
-            "end_date": f"{do:%Y%m%d}", "max_records": 200, "start_record": start,
-            "apikey": klucz("IEEE_API_KEY")})
-        info["trafienia"] = int(d.get("total_records") or d.get("totalfound") or 0)
-        artykuly = d.get("articles") or []
-        for a in artykuly:
-            if a.get("content_type") in pomijane:
+        d = fetch_json("https://ieeexploreapi.ieee.org/api/v1/search/articles", {
+            "querytext": f"({info['query']})", "start_date": f"{since:%Y%m%d}",
+            "end_date": f"{until:%Y%m%d}", "max_records": 200, "start_record": start,
+            "apikey": api_key("IEEE_API_KEY")})
+        info["hits"] = int(d.get("total_records") or d.get("totalfound") or 0)
+        articles = d.get("articles") or []
+        for a in articles:
+            if a.get("content_type") in skipped:
                 continue
-            autorzy = a.get("authors") or {}
-            autorzy = autorzy.get("authors", []) if isinstance(autorzy, dict) else autorzy
-            slowa = [t for g in (a.get("index_terms") or {}).values() for t in g.get("terms", [])]
-            yield rekord(a.get("title"), "; ".join(x.get("full_name", "") for x in autorzy),
-                         a.get("publication_title"), a.get("publication_date") or a.get("publication_year"),
-                         a.get("doi"), a.get("abstract_url") or a.get("html_url"),
-                         a.get("abstract"), "; ".join(slowa))
+            authors = a.get("authors") or {}
+            authors = authors.get("authors", []) if isinstance(authors, dict) else authors
+            index_terms = [t for g in (a.get("index_terms") or {}).values() for t in g.get("terms", [])]
+            yield make_record(a.get("title"), "; ".join(x.get("full_name", "") for x in authors),
+                              a.get("publication_title"),
+                              a.get("publication_date") or a.get("publication_year"),
+                              a.get("doi"), a.get("abstract_url") or a.get("html_url"),
+                              a.get("abstract"), "; ".join(index_terms))
         start += 200
-        if not artykuly or start > info["trafienia"]:
+        if not articles or start > info["hits"]:
             return
         time.sleep(0.5)
 
 
-def naglowki_elsevier():
-    n = {"X-ELS-APIKey": klucz("ELSEVIER_API_KEY")}
-    if klucz("ELSEVIER_INSTTOKEN"):
-        n["X-ELS-Insttoken"] = klucz("ELSEVIER_INSTTOKEN")
-    return n
+def elsevier_headers():
+    headers = {"X-ELS-APIKey": api_key("ELSEVIER_API_KEY")}
+    if api_key("ELSEVIER_INSTTOKEN"):
+        headers["X-ELS-Insttoken"] = api_key("ELSEVIER_INSTTOKEN")
+    return headers
 
 
-def scopus(od, do, konferencje, info):
-    typ = "(SRCTYPE(j) OR SRCTYPE(p))" if konferencje else "SRCTYPE(j)"
-    # AFT oznacza "po dniu", stąd dzień wcześniej.
-    info["zapytanie"] = (f"{zapytanie_z_kontekstem('TITLE-ABS-KEY')} AND {typ} "
-                         f"AND ORIG-LOAD-DATE AFT {od - timedelta(days=1):%Y%m%d}")
+def scopus(since, until, conferences, info):
+    source_type = "(SRCTYPE(j) OR SRCTYPE(p))" if conferences else "SRCTYPE(j)"
+    # AFT means "after that day", hence one day earlier.
+    info["query"] = (f"{query_with_context('TITLE-ABS-KEY')} AND {source_type} "
+                     f"AND ORIG-LOAD-DATE AFT {since - timedelta(days=1):%Y%m%d}")
     start = 0
     while True:
-        d = pobierz("https://api.elsevier.com/content/search/scopus",
-                    {"query": info["zapytanie"], "count": 25, "start": start},
-                    naglowki_elsevier())["search-results"]
-        info["trafienia"] = int(d.get("opensearch:totalResults") or 0)
-        wpisy = [w for w in d.get("entry", []) if "error" not in w]
-        for w in wpisy:
-            link = next((l["@href"] for l in w.get("link", []) if l.get("@ref") == "scopus"), "")
-            yield rekord(w.get("dc:title"), w.get("dc:creator"), w.get("prism:publicationName"),
-                         w.get("prism:coverDate"), w.get("prism:doi"), link,
-                         w.get("dc:description"), w.get("authkeywords"))
+        d = fetch_json("https://api.elsevier.com/content/search/scopus",
+                       {"query": info["query"], "count": 25, "start": start},
+                       elsevier_headers())["search-results"]
+        info["hits"] = int(d.get("opensearch:totalResults") or 0)
+        entries = [e for e in d.get("entry", []) if "error" not in e]
+        for e in entries:
+            link = next((l["@href"] for l in e.get("link", []) if l.get("@ref") == "scopus"), "")
+            yield make_record(e.get("dc:title"), e.get("dc:creator"), e.get("prism:publicationName"),
+                              e.get("prism:coverDate"), e.get("prism:doi"), link,
+                              e.get("dc:description"), e.get("authkeywords"))
         start += 25
-        if not wpisy or start >= info["trafienia"]:
+        if not entries or start >= info["hits"]:
             return
         time.sleep(0.3)
 
 
-def wos(od, do, konferencje, info):
-    # modifiedTimeSpan obejmuje też poprawki starych rekordów, stąd filtr roku.
-    info["zapytanie"] = f"{zapytanie_z_kontekstem('TS=')} AND PY={od.year - 1}-{do.year + 1}"
-    strona = 1
+def wos(since, until, conferences, info):
+    # modifiedTimeSpan also covers corrections to old records, hence the year filter.
+    info["query"] = f"{query_with_context('TS=')} AND PY={since.year - 1}-{until.year + 1}"
+    page = 1
     while True:
-        d = pobierz("https://api.clarivate.com/apis/wos-starter/v1/documents", {
-            "db": "WOS", "q": info["zapytanie"], "limit": 50, "page": strona,
-            "modifiedTimeSpan": f"{od} {do}", "sortField": "LD+D"},
-            {"X-ApiKey": klucz("WOS_API_KEY")})
-        info["trafienia"] = int(d.get("metadata", {}).get("total") or 0)
-        hity = d.get("hits") or []
-        for h in hity:
-            typy = " ".join((h.get("types") or []) + (h.get("sourceTypes") or []))
-            if not konferencje and "Proceedings" in typy:
+        d = fetch_json("https://api.clarivate.com/apis/wos-starter/v1/documents", {
+            "db": "WOS", "q": info["query"], "limit": 50, "page": page,
+            "modifiedTimeSpan": f"{since} {until}", "sortField": "LD+D"},
+            {"X-ApiKey": api_key("WOS_API_KEY")})
+        info["hits"] = int(d.get("metadata", {}).get("total") or 0)
+        hits = d.get("hits") or []
+        for h in hits:
+            types = " ".join((h.get("types") or []) + (h.get("sourceTypes") or []))
+            if not conferences and "Proceedings" in types:
                 continue
             s = h.get("source") or {}
-            yield rekord(h.get("title"),
-                         "; ".join(a.get("displayName", "") for a in (h.get("names") or {}).get("authors") or []),
-                         s.get("sourceTitle"), f"{s.get('publishYear', '')} {s.get('publishMonth', '')}".strip(),
-                         (h.get("identifiers") or {}).get("doi"), (h.get("links") or {}).get("record"),
-                         "", "; ".join((h.get("keywords") or {}).get("authorKeywords") or []))
-        if not hity or strona * 50 >= info["trafienia"]:
+            yield make_record(h.get("title"),
+                              "; ".join(a.get("displayName", "") for a in (h.get("names") or {}).get("authors") or []),
+                              s.get("sourceTitle"),
+                              f"{s.get('publishYear', '')} {s.get('publishMonth', '')}".strip(),
+                              (h.get("identifiers") or {}).get("doi"), (h.get("links") or {}).get("record"),
+                              "", "; ".join((h.get("keywords") or {}).get("authorKeywords") or []))
+        if not hits or page * 50 >= info["hits"]:
             return
-        strona += 1
+        page += 1
         time.sleep(1)
 
 
-def sciencedirect(od, do, konferencje, info):
-    # Pole "title", bo "qs" przeszukuje pełny tekst i daje głównie szum.
-    zapytania = porcje(terminy("pewne") + terminy("niepewne"), 240)
-    info["zapytanie"] = "title: " + " | ".join(zapytania)
-    info["trafienia"] = 0
-    for zapytanie in zapytania:
+def sciencedirect(since, until, conferences, info):
+    # The "title" field, because "qs" searches the full text and returns mostly noise.
+    queries = split_queries(terms("strong") + terms("ambiguous"), 240)
+    info["query"] = "title: " + " | ".join(queries)
+    info["hits"] = 0
+    for query in queries:
         offset = 0
         while True:
-            d = pobierz("https://api.elsevier.com/content/search/sciencedirect",
-                        naglowki=naglowki_elsevier(),
-                        dane={"title": zapytanie, "loadedAfter": f"{od}T00:00:00Z",
-                              "display": {"offset": offset, "show": 100, "sortBy": "date"}})
-            razem = int(d.get("resultsFound") or 0)
-            info["trafienia"] += razem if offset == 0 else 0
-            wyniki = d.get("results") or []
-            for a in wyniki:
-                yield rekord(a.get("title"), "; ".join(x.get("name", "") for x in a.get("authors") or []),
-                             a.get("sourceTitle"), a.get("publicationDate"), a.get("doi"), a.get("uri"))
+            d = fetch_json("https://api.elsevier.com/content/search/sciencedirect",
+                           headers=elsevier_headers(),
+                           body={"title": query, "loadedAfter": f"{since}T00:00:00Z",
+                                 "display": {"offset": offset, "show": 100, "sortBy": "date"}})
+            total = int(d.get("resultsFound") or 0)
+            info["hits"] += total if offset == 0 else 0
+            results = d.get("results") or []
+            for a in results:
+                yield make_record(a.get("title"), "; ".join(x.get("name", "") for x in a.get("authors") or []),
+                                  a.get("sourceTitle"), a.get("publicationDate"), a.get("doi"), a.get("uri"))
             offset += 100
-            if not wyniki or offset >= min(razem, 6000):
+            if not results or offset >= min(total, 6000):
                 break
             time.sleep(0.5)
 
 
-def springer(od, do, konferencje, info):
-    info["zapytanie"] = (f"({lub(terminy('pewne') + terminy('niepewne'))}) "
-                         f"onlinedatefrom:{od} onlinedateto:{do}")
+def springer(since, until, conferences, info):
+    info["query"] = (f"({join_or(terms('strong') + terms('ambiguous'))}) "
+                     f"onlinedatefrom:{since} onlinedateto:{until}")
     start = 1
     while True:
-        d = pobierz("https://api.springernature.com/meta/v2/json", {
-            "q": info["zapytanie"], "s": start, "p": 25, "api_key": klucz("SPRINGER_API_KEY")})
-        info["trafienia"] = int((d.get("result") or [{}])[0].get("total") or 0)
-        rekordy = d.get("records") or []
-        for r in rekordy:
-            typ = r.get("contentType", "")
-            if typ != "Article" and not (konferencje and "Conference" in typ):
+        d = fetch_json("https://api.springernature.com/meta/v2/json", {
+            "q": info["query"], "s": start, "p": 25, "api_key": api_key("SPRINGER_API_KEY")})
+        info["hits"] = int((d.get("result") or [{}])[0].get("total") or 0)
+        records = d.get("records") or []
+        for r in records:
+            content_type = r.get("contentType", "")
+            if content_type != "Article" and not (conferences and "Conference" in content_type):
                 continue
-            linki = r.get("url") or []
-            yield rekord(r.get("title"), "; ".join(c.get("creator", "") for c in r.get("creators") or []),
-                         r.get("publicationName"), r.get("onlineDate") or r.get("publicationDate"),
-                         r.get("doi"), linki[0].get("value", "") if linki else "",
-                         r.get("abstract"), r.get("keyword"))
+            links = r.get("url") or []
+            yield make_record(r.get("title"), "; ".join(c.get("creator", "") for c in r.get("creators") or []),
+                              r.get("publicationName"), r.get("onlineDate") or r.get("publicationDate"),
+                              r.get("doi"), links[0].get("value", "") if links else "",
+                              r.get("abstract"), r.get("keyword"))
         start += 25
-        if not rekordy or start > info["trafienia"]:
+        if not records or start > info["hits"]:
             return
         time.sleep(1)
 
 
-def scholar(od, do, konferencje, info):
-    # Google Scholar nie ma API; SerpAPI jest płatnym pośrednikiem z darmowym
-    # limitem. Wyniki od najnowszych, bez dokładnego filtra daty.
-    zapytania = porcje(terminy("pewne"), 200, 10)
-    info["zapytanie"] = " | ".join(zapytania) + " (najnowsze)"
-    info["trafienia"] = 0
-    for zapytanie in zapytania:
-        for strona in range(MAKS_STRON_SCHOLAR):
-            d = pobierz("https://serpapi.com/search.json", {
-                "engine": "google_scholar", "q": zapytanie, "as_ylo": od.year, "scisbd": 1,
-                "as_sdt": 0, "num": 20, "start": strona * 20, "api_key": klucz("SERPAPI_KEY")})
-            if strona == 0:
-                info["trafienia"] += int((d.get("search_information") or {}).get("total_results") or 0)
-            wyniki = d.get("organic_results") or []
-            for a in wyniki:
-                opis = a.get("publication_info", {}).get("summary", "").split(" - ")
-                srodek = opis[1] if len(opis) > 1 else ""
-                rok = re.search(r"\b(?:19|20)\d\d\b", srodek)
-                yield rekord(a.get("title"), opis[0], re.sub(r",?\s*(19|20)\d\d$", "", srodek),
-                             rok.group() if rok else "", "", a.get("link"), a.get("snippet"))
-            if len(wyniki) < 20:
+def scholar(since, until, conferences, info):
+    # Google Scholar has no API; SerpAPI is a paid intermediary with a free
+    # quota. Results come newest first, without an exact date filter.
+    queries = split_queries(terms("strong"), 200, 10)
+    info["query"] = " | ".join(queries) + " (newest first)"
+    info["hits"] = 0
+    for query in queries:
+        for page in range(MAX_SCHOLAR_PAGES):
+            d = fetch_json("https://serpapi.com/search.json", {
+                "engine": "google_scholar", "q": query, "as_ylo": since.year, "scisbd": 1,
+                "as_sdt": 0, "num": 20, "start": page * 20, "api_key": api_key("SERPAPI_KEY")})
+            if page == 0:
+                info["hits"] += int((d.get("search_information") or {}).get("total_results") or 0)
+            results = d.get("organic_results") or []
+            for a in results:
+                summary = a.get("publication_info", {}).get("summary", "").split(" - ")
+                middle = summary[1] if len(summary) > 1 else ""
+                year = re.search(r"\b(?:19|20)\d\d\b", middle)
+                yield make_record(a.get("title"), summary[0], re.sub(r",?\s*(19|20)\d\d$", "", middle),
+                                  year.group() if year else "", "", a.get("link"), a.get("snippet"))
+            if len(results) < 20:
                 break
 
 
-def openalex(od, do, konferencje, info):
-    typ = "journal|conference" if konferencje else "journal"
-    info["zapytanie"] = (f"title_and_abstract.search:{zapytanie_z_kontekstem('')},"
-                         f"from_publication_date:{od},primary_location.source.type:{typ}")
-    params = {"filter": info["zapytanie"], "per_page": 200, "sort": "publication_date:desc",
+def openalex(since, until, conferences, info):
+    source_type = "journal|conference" if conferences else "journal"
+    info["query"] = (f"title_and_abstract.search:{query_with_context('')},"
+                     f"from_publication_date:{since},primary_location.source.type:{source_type}")
+    params = {"filter": info["query"], "per_page": 200, "sort": "publication_date:desc",
               "select": "doi,title,authorships,primary_location,publication_date,abstract_inverted_index"}
-    # Bez klucza OpenAlex pozwala na page= do 10 000 wyników; cursor= wymaga klucza.
-    if klucz("OPENALEX_API_KEY"):
-        params.update(api_key=klucz("OPENALEX_API_KEY"), cursor="*")
+    # Without a key OpenAlex allows page= up to 10,000 results; cursor= needs a key.
+    if api_key("OPENALEX_API_KEY"):
+        params.update(api_key=api_key("OPENALEX_API_KEY"), cursor="*")
     else:
         params["page"] = 1
     while True:
-        d = pobierz("https://api.openalex.org/works", params)
-        info["trafienia"] = d["meta"]["count"]
+        d = fetch_json("https://api.openalex.org/works", params)
+        info["hits"] = d["meta"]["count"]
         for a in d["results"]:
-            miejsce = a.get("primary_location") or {}
-            # Abstrakt przychodzi jako {słowo: [pozycje]}.
-            slowa = sorted((i, slowo) for slowo, pozycje in (a.get("abstract_inverted_index") or {}).items()
-                           for i in pozycje)
-            yield rekord(a.get("title"),
-                         "; ".join((x.get("author") or {}).get("display_name") or "" for x in a.get("authorships") or []),
-                         (miejsce.get("source") or {}).get("display_name"), a.get("publication_date"),
-                         a.get("doi"), miejsce.get("landing_page_url"), " ".join(slowo for _, slowo in slowa))
+            location = a.get("primary_location") or {}
+            # The abstract comes as {word: [positions]}.
+            words = sorted((i, word) for word, positions in (a.get("abstract_inverted_index") or {}).items()
+                           for i in positions)
+            yield make_record(a.get("title"),
+                              "; ".join((x.get("author") or {}).get("display_name") or ""
+                                        for x in a.get("authorships") or []),
+                              (location.get("source") or {}).get("display_name"), a.get("publication_date"),
+                              a.get("doi"), location.get("landing_page_url"),
+                              " ".join(word for _, word in words))
         if len(d["results"]) < 200:
             return
         if "cursor" in params:
@@ -436,323 +440,324 @@ def openalex(od, do, konferencje, info):
             if not params["cursor"]:
                 return
         elif params["page"] * 200 >= 10000:
-            raise BladBazy("bez klucza dostępne jest 10 000 najnowszych wyników; "
-                           "skróć okres albo dodaj OPENALEX_API_KEY")
+            raise SourceError("without a key only the newest 10,000 results are available; "
+                              "shorten the period or add OPENALEX_API_KEY")
         else:
             params["page"] += 1
-        time.sleep(1.5)  # limit złożonych zapytań: 1 na sekundę
+        time.sleep(1.5)  # limit for complex queries: 1 per second
 
 
-def plik_ris(plik):
-    """Czyta eksport RIS (Scopus, WoS, IEEE Xplore, ScienceDirect, Zotero...)."""
-    pola, ostatni = {}, None
-    for linia in plik.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-        m = re.match(r"^([A-Z][A-Z0-9])  -(?: (.*))?$", linia)
+def read_ris(path):
+    """Read a RIS export (Scopus, WoS, IEEE Xplore, ScienceDirect, Zotero...)."""
+    fields, last = {}, None
+    for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        m = re.match(r"^([A-Z][A-Z0-9])  -(?: (.*))?$", line)
         if not m:
-            if ostatni and linia.strip():  # ciąg dalszy długiego pola
-                pola[ostatni][-1] += " " + linia.strip()
+            if last and line.strip():  # continuation of a long field
+                fields[last][-1] += " " + line.strip()
             continue
-        znacznik, wartosc = m[1], (m[2] or "").strip()
-        if znacznik != "ER":
-            pola.setdefault(znacznik, []).append(wartosc)
-            ostatni = znacznik
+        tag, value = m[1], (m[2] or "").strip()
+        if tag != "ER":
+            fields.setdefault(tag, []).append(value)
+            last = tag
             continue
 
-        def pole(*nazwy):
-            return next((pola[n][0] for n in nazwy if pola.get(n)), "")
-        yield rekord(pole("TI", "T1"), "; ".join(pola.get("AU") or pola.get("A1") or []),
-                     pole("T2", "JO", "JF", "JA"), pole("PY", "Y1", "DA").strip("/"), pole("DO"),
-                     pole("UR"), pole("AB", "N2"), "; ".join(pola.get("KW") or []),
-                     baza=pole("DB") or plik.stem)
-        pola, ostatni = {}, None
+        def first(*names):
+            return next((fields[n][0] for n in names if fields.get(n)), "")
+        yield make_record(first("TI", "T1"), "; ".join(fields.get("AU") or fields.get("A1") or []),
+                          first("T2", "JO", "JF", "JA"), first("PY", "Y1", "DA").strip("/"), first("DO"),
+                          first("UR"), first("AB", "N2"), "; ".join(fields.get("KW") or []),
+                          source=first("DB") or path.stem)
+        fields, last = {}, None
 
 
-WYDAWCY_CROSSREF = {"IEEE Xplore": "263", "ScienceDirect": "78", "SpringerLink": "297"}
+CROSSREF_PUBLISHERS = {"IEEE Xplore": "263", "ScienceDirect": "78", "SpringerLink": "297"}
 
 
-def crossref(od, do, konferencje, info, bazy):
-    """Zastępczo dla baz wydawców bez działającego klucza API."""
-    nazwy = {WYDAWCY_CROSSREF[b]: b for b in bazy}
-    filtr = [f"member:{m}" for m in nazwy] + [f"from-created-date:{od}", "type:journal-article"]
-    if konferencje:
-        filtr.append("type:proceedings-article")
-    lista = terminy("pewne") + terminy("niepewne")
-    info["zapytanie"] = "query.bibliographic: " + " | ".join(lista) + f" [{','.join(filtr)}]"
-    info["trafienia"] = 0
-    pola = "DOI,title,author,container-title,issued,created,abstract,member,URL"
-    for termin in lista:
-        offset, pasuje = 0, wzorzec([termin])
+def crossref(since, until, conferences, info, sources):
+    """Fallback for publisher databases without a working API key."""
+    names = {CROSSREF_PUBLISHERS[s]: s for s in sources}
+    filters = [f"member:{m}" for m in names] + [f"from-created-date:{since}", "type:journal-article"]
+    if conferences:
+        filters.append("type:proceedings-article")
+    term_list = terms("strong") + terms("ambiguous")
+    info["query"] = "query.bibliographic: " + " | ".join(term_list) + f" [{','.join(filters)}]"
+    info["hits"] = 0
+    fields = "DOI,title,author,container-title,issued,created,abstract,member,URL"
+    for term in term_list:
+        offset, pattern = 0, build_pattern([term])
         while True:
-            params = {"query.bibliographic": termin, "filter": ",".join(filtr),
-                      "rows": 200, "offset": offset, "select": pola}
-            if klucz("CROSSREF_MAILTO"):
-                params["mailto"] = klucz("CROSSREF_MAILTO")
-            d = pobierz("https://api.crossref.org/works", params)["message"]
-            trafione = 0
+            params = {"query.bibliographic": term, "filter": ",".join(filters),
+                      "rows": 200, "offset": offset, "select": fields}
+            if api_key("CROSSREF_MAILTO"):
+                params["mailto"] = api_key("CROSSREF_MAILTO")
+            d = fetch_json("https://api.crossref.org/works", params)["message"]
+            matched = 0
             for a in d["items"]:
-                r = rekord(" ".join(a.get("title") or []),
-                           "; ".join(f"{x.get('family', '')}, {x.get('given', '')}".strip(", ")
-                                     or x.get("name", "") for x in a.get("author") or []),
-                           (a.get("container-title") or [""])[0], data_crossref(a), a.get("DOI"),
-                           a.get("URL"), a.get("abstract"), baza=nazwy.get(str(a.get("member")), "Crossref"))
-                if pasuje.search(f"{r['tytul']} {r['abstrakt']}"):
-                    trafione += 1
-                    info["trafienia"] += 1
+                r = make_record(" ".join(a.get("title") or []),
+                                "; ".join(f"{x.get('family', '')}, {x.get('given', '')}".strip(", ")
+                                          or x.get("name", "") for x in a.get("author") or []),
+                                (a.get("container-title") or [""])[0], crossref_date(a), a.get("DOI"),
+                                a.get("URL"), a.get("abstract"),
+                                source=names.get(str(a.get("member")), "Crossref"))
+                if pattern.search(f"{r['title']} {r['abstract']}"):
+                    matched += 1
+                    info["hits"] += 1
                     yield r
             offset += 200
-            # Crossref szuka dowolnego ze słów, sortując wg trafności: cała
-            # strona bez dopasowania oznacza, że dalej jest już tylko szum.
-            if not trafione or offset >= min(d["total-results"], 10000):
+            # Crossref matches any of the words and sorts by relevance: a whole
+            # page without a match means that only noise is left.
+            if not matched or offset >= min(d["total-results"], 10000):
                 break
             time.sleep(1)
         time.sleep(1)
 
 
-def data_crossref(a):
-    czesci = ((a.get("issued") or {}).get("date-parts") or [[None]])[0]
-    if len(czesci) < 2:  # sam rok: dokładniejsza jest data rejestracji DOI
-        czesci = a["created"]["date-parts"][0]
-    return "-".join(f"{c:02d}" for c in czesci)
+def crossref_date(a):
+    parts = ((a.get("issued") or {}).get("date-parts") or [[None]])[0]
+    if len(parts) < 2:  # year only: the DOI registration date is more precise
+        parts = a["created"]["date-parts"][0]
+    return "-".join(f"{p:02d}" for p in parts)
 
 
-# nazwa: (funkcja, wymagany klucz, czy zapytanie bazy samo sprawdza słowa kluczowe
-#         w tytule/abstrakcie - wtedy nie odrzucamy rekordów, w których ich nie widać)
-BAZY = {
+# name: (function, required key, whether the source itself checks the keywords in the
+#        title/abstract - if so, records where we cannot see them are not rejected)
+SOURCES = {
     "IEEE Xplore": (ieee, "IEEE_API_KEY", True),
     "Scopus": (scopus, "ELSEVIER_API_KEY", True),
     "Web of Science": (wos, "WOS_API_KEY", True),
     "ScienceDirect": (sciencedirect, "ELSEVIER_API_KEY", False),
     "SpringerLink": (springer, "SPRINGER_API_KEY", False),
     "Google Scholar": (scholar, "SERPAPI_KEY", False),
-    "OpenAlex": (openalex, None, False),  # działa bez klucza
+    "OpenAlex": (openalex, None, False),  # works without a key
 }
 
-# ------------------------------------------------------------- BAZA LOKALNA
+# ------------------------------------------------------------ LOCAL DATABASE
 
-KOLUMNY = ["tytul", "autorzy", "czasopismo", "data", "doi", "url", "abstrakt",
-           "slowa_autora", "slowa_kluczowe", "ocena", "bazy"]
+COLUMNS = ["title", "authors", "journal", "date", "doi", "url", "abstract",
+           "author_keywords", "matched_keywords", "relevance", "sources"]
 
 
-def otworz_baze():
-    db = sqlite3.connect(BAZA)
+def open_db():
+    db = sqlite3.connect(DB_FILE)
     db.row_factory = sqlite3.Row
     db.executescript(f"""
-        CREATE TABLE IF NOT EXISTS artykuly (
-            id INTEGER PRIMARY KEY, {', '.join(k + ' TEXT' for k in KOLUMNY)},
-            klucz_tytulu TEXT, dodano TEXT);
-        CREATE UNIQUE INDEX IF NOT EXISTS i_doi ON artykuly(doi) WHERE doi <> '';
-        CREATE INDEX IF NOT EXISTS i_tytul ON artykuly(klucz_tytulu);
-        CREATE TABLE IF NOT EXISTS stan (klucz TEXT PRIMARY KEY, ostatnio TEXT);
+        CREATE TABLE IF NOT EXISTS articles (
+            id INTEGER PRIMARY KEY, {', '.join(c + ' TEXT' for c in COLUMNS)},
+            title_key TEXT, added TEXT);
+        CREATE UNIQUE INDEX IF NOT EXISTS i_doi ON articles(doi) WHERE doi <> '';
+        CREATE INDEX IF NOT EXISTS i_title ON articles(title_key);
+        CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, last_run TEXT);
     """)
     return db
 
 
-def zapisz_artykul(db, r, baza, uruchomienie):
-    """Dodaje artykuł lub uzupełnia istniejący. Zwraca True, jeśli jest nowy."""
-    r["klucz_tytulu"] = re.sub(r"\W+", "", r["tytul"].lower())
-    stary = None
+def save_article(db, r, source, run):
+    """Add an article or complete an existing one. Return True if it is new."""
+    r["title_key"] = re.sub(r"\W+", "", r["title"].lower())
+    old = None
     if r["doi"]:
-        stary = db.execute("SELECT * FROM artykuly WHERE doi = ?", (r["doi"],)).fetchone()
-    if not stary:  # ten sam tytuł łączymy tylko, gdy DOI się nie wykluczają
-        stary = db.execute("SELECT * FROM artykuly WHERE klucz_tytulu = ? AND (doi = '' OR ? = '')",
-                           (r["klucz_tytulu"], r["doi"])).fetchone()
-    if not stary:
-        pola = KOLUMNY + ["klucz_tytulu", "dodano"]
-        r.update(bazy=baza, dodano=uruchomienie)
-        db.execute(f"INSERT INTO artykuly ({', '.join(pola)}) VALUES ({', '.join('?' * len(pola))})",
-                   [r[p] for p in pola])
+        old = db.execute("SELECT * FROM articles WHERE doi = ?", (r["doi"],)).fetchone()
+    if not old:  # merge equal titles only when the DOIs do not contradict each other
+        old = db.execute("SELECT * FROM articles WHERE title_key = ? AND (doi = '' OR ? = '')",
+                         (r["title_key"], r["doi"])).fetchone()
+    if not old:
+        fields = COLUMNS + ["title_key", "added"]
+        r.update(sources=source, added=run)
+        db.execute(f"INSERT INTO articles ({', '.join(fields)}) VALUES ({', '.join('?' * len(fields))})",
+                   [r[f] for f in fields])
         return True
-    zmiany = {p: r[p] for p in ("autorzy", "doi", "abstrakt", "slowa_autora", "slowa_kluczowe")
-              if r[p] and not stary[p]}
-    if r["ocena"] == "pewny" != stary["ocena"]:
-        zmiany["ocena"] = "pewny"
-    bazy = "; ".join(dict.fromkeys(f"{stary['bazy']}; {baza}".split("; ")))
-    if bazy != stary["bazy"]:
-        zmiany["bazy"] = bazy
-    if zmiany:
-        db.execute(f"UPDATE artykuly SET {', '.join(k + ' = ?' for k in zmiany)} WHERE id = ?",
-                   [*zmiany.values(), stary["id"]])
+    changes = {f: r[f] for f in ("authors", "doi", "abstract", "author_keywords", "matched_keywords")
+               if r[f] and not old[f]}
+    if r["relevance"] == "certain" != old["relevance"]:
+        changes["relevance"] = "certain"
+    sources = "; ".join(dict.fromkeys(f"{old['sources']}; {source}".split("; ")))
+    if sources != old["sources"]:
+        changes["sources"] = sources
+    if changes:
+        db.execute(f"UPDATE articles SET {', '.join(k + ' = ?' for k in changes)} WHERE id = ?",
+                   [*changes.values(), old["id"]])
     return False
 
 
-def klucz_stanu(baza, konferencje):
-    """Zmiana słów kluczowych daje nowy klucz, czyli wyszukiwanie od początku."""
-    odcisk = hashlib.sha256(json.dumps([SLOWA_KLUCZOWE, KONTEKST, konferencje]).encode())
-    return f"{baza}|{odcisk.hexdigest()[:12]}"
+def state_key(source, conferences):
+    """Changing the keywords gives a new key, i.e. the search starts over."""
+    digest = hashlib.sha256(json.dumps([KEYWORDS, CONTEXT, conferences]).encode())
+    return f"{source}|{digest.hexdigest()[:12]}"
 
 
-def ostatnio(db, stan):
-    w = db.execute("SELECT ostatnio FROM stan WHERE klucz = ?", (stan,)).fetchone()
-    return date.fromisoformat(w[0]) if w else None
+def last_run(db, key):
+    row = db.execute("SELECT last_run FROM state WHERE key = ?", (key,)).fetchone()
+    return date.fromisoformat(row[0]) if row else None
 
 
-# ------------------------------------------------------------------- EKSPORT
+# -------------------------------------------------------------------- EXPORT
 
 
-def eksportuj(db, nazwa, warunek="1", parametry=()):
-    wiersze = db.execute(f"SELECT * FROM artykuly WHERE {warunek} "
-                         "ORDER BY ocena = 'pewny' DESC, data DESC, tytul", parametry).fetchall()
-    if not wiersze:
+def export(db, name, condition="1", params=()):
+    rows = db.execute(f"SELECT * FROM articles WHERE {condition} "
+                      "ORDER BY relevance = 'certain' DESC, date DESC, title", params).fetchall()
+    if not rows:
         return None
-    WYNIKI.mkdir(exist_ok=True)
-    # utf-8-sig i średnik: polski Excel otwiera plik poprawnie po dwukliku.
-    with open(WYNIKI / f"{nazwa}.csv", "w", newline="", encoding="utf-8-sig") as f:
+    RESULTS.mkdir(exist_ok=True)
+    # utf-8-sig and semicolons: Excel with Polish settings opens the file correctly.
+    with open(RESULTS / f"{name}.csv", "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f, delimiter=";")
-        w.writerow(KOLUMNY + ["dodano"])
-        for r in wiersze:  # apostrof: Excel nie potraktuje tekstu jako formuły
-            w.writerow([("'" + r[k]) if (r[k] or "")[:1] in ("=", "+", "-", "@") else r[k]
-                        for k in KOLUMNY + ["dodano"]])
-    with open(WYNIKI / f"{nazwa}.ris", "w", encoding="utf-8") as f:
-        for r in wiersze:
-            rok = re.search(r"\b(?:19|20)\d\d\b", r["data"] or "")
-            pola = [("TY", "JOUR"), ("TI", r["tytul"])]
-            pola += [("AU", a) for a in (r["autorzy"] or "").split("; ")]
-            pola += [("JO", r["czasopismo"]), ("PY", rok.group() if rok else ""), ("DO", r["doi"]),
-                     ("UR", r["url"]), ("AB", r["abstrakt"])]
-            pola += [("KW", k) for k in (r["slowa_autora"] or "").split("; ")]
-            pola += [("DB", r["bazy"]), ("N1", f"Ocena: {r['ocena']}")]
-            f.write("".join(f"{t}  - {v}\n" for t, v in pola if v) + "ER  - \n\n")
-    return WYNIKI / f"{nazwa}.csv"
+        w.writerow(COLUMNS + ["added"])
+        for r in rows:  # apostrophe: Excel will not treat the text as a formula
+            w.writerow([("'" + r[c]) if (r[c] or "")[:1] in ("=", "+", "-", "@") else r[c]
+                        for c in COLUMNS + ["added"]])
+    with open(RESULTS / f"{name}.ris", "w", encoding="utf-8") as f:
+        for r in rows:
+            year = re.search(r"\b(?:19|20)\d\d\b", r["date"] or "")
+            fields = [("TY", "JOUR"), ("TI", r["title"])]
+            fields += [("AU", a) for a in (r["authors"] or "").split("; ")]
+            fields += [("JO", r["journal"]), ("PY", year.group() if year else ""), ("DO", r["doi"]),
+                       ("UR", r["url"]), ("AB", r["abstract"])]
+            fields += [("KW", k) for k in (r["author_keywords"] or "").split("; ")]
+            fields += [("DB", r["sources"]), ("N1", f"Relevance: {r['relevance']}")]
+            f.write("".join(f"{t}  - {v}\n" for t, v in fields if v) + "ER  - \n\n")
+    return RESULTS / f"{name}.csv"
 
 
-def dopisz_dziennik(wiersz):
-    """Dziennik wyszukiwań: zapytania i liczby potrzebne do opisu metodyki."""
-    WYNIKI.mkdir(exist_ok=True)
-    plik = WYNIKI / "dziennik_wyszukiwan.csv"
-    nowy = not plik.exists()
-    with open(plik, "a", newline="", encoding="utf-8-sig" if nowy else "utf-8") as f:
-        w = csv.DictWriter(f, wiersz.keys(), delimiter=";")
-        if nowy:
+def append_log(row):
+    """Search log: the queries and counts needed to describe the methodology."""
+    RESULTS.mkdir(exist_ok=True)
+    path = RESULTS / "search_log.csv"
+    is_new = not path.exists()
+    with open(path, "a", newline="", encoding="utf-8-sig" if is_new else "utf-8") as f:
+        w = csv.DictWriter(f, row.keys(), delimiter=";")
+        if is_new:
             w.writeheader()
-        w.writerow(wiersz)
+        w.writerow(row)
 
 
-# -------------------------------------------------------------------- PROGRAM
+# ---------------------------------------------------------------------- MAIN
 
 
-def zbierz(funkcja, *argumenty):
-    """Pobiera rekordy; przy błędzie zachowuje to, co już przyszło."""
-    info, rekordy = {"zapytanie": "", "trafienia": 0}, []
+def collect(function, *args):
+    """Fetch records; on an error keep those that have already arrived."""
+    info, records = {"query": "", "hits": 0}, []
     try:
-        for r in funkcja(*argumenty[:3], info, *argumenty[3:]):
-            if len(rekordy) >= MAKS_REKORDOW:
-                return rekordy, info, f"osiągnięto limit {MAKS_REKORDOW} rekordów"
-            rekordy.append(r)
-    except BladBazy as e:
-        return rekordy, info, str(e)
+        for r in function(*args[:3], info, *args[3:]):
+            if len(records) >= MAX_RECORDS:
+                return records, info, f"limit of {MAX_RECORDS} records reached"
+            records.append(r)
+    except SourceError as e:
+        return records, info, str(e)
     except (KeyError, TypeError, ValueError, AttributeError, IndexError) as e:
-        return rekordy, info, f"nieoczekiwany format odpowiedzi ({type(e).__name__}: {e})"
-    return rekordy, info, ""
+        return records, info, f"unexpected response format ({type(e).__name__}: {e})"
+    return records, info, ""
 
 
-def przetworz(db, etykieta, wynik, od, dzis, uruchomienie, stany, ufaj):
-    rekordy, info, blad = wynik
-    pasujace = nowe = 0
-    for r in rekordy:
-        if not r["tytul"] or REDAKCYJNE.search(r["tytul"]):
+def process(db, label, result, since, today, run, state_keys, trusted):
+    records, info, error = result
+    matched = new = 0
+    for r in records:
+        if not r["title"] or FRONT_MATTER.search(r["title"]):
             continue
-        tekst = f"{r['tytul']} {r['abstrakt']} {r['slowa_autora']}"
-        slowa, pewne = dopasuj(tekst, r["czasopismo"])
-        if not slowa and (not ufaj or WYKLUCZ.search(tekst)):
+        text = f"{r['title']} {r['abstract']} {r['author_keywords']}"
+        found, certain = match_keywords(text, r["journal"])
+        if not found and (not trusted or EXCLUDE.search(text)):
             continue
-        r["slowa_kluczowe"] = ", ".join(slowa)
-        r["ocena"] = "pewny" if pewne else "do sprawdzenia"
-        pasujace += 1
-        nowe += zapisz_artykul(db, r, r.pop("baza", etykieta), uruchomienie)
-    if not blad:
-        for stan in stany:
-            poprzednio = ostatnio(db, stan)
-            # Nie przesuwaj daty, jeśli --od zostawiło lukę w pokryciu.
-            if poprzednio is None or od <= poprzednio:
-                db.execute("INSERT OR REPLACE INTO stan VALUES (?, ?)", (stan, dzis.isoformat()))
+        r["matched_keywords"] = ", ".join(found)
+        r["relevance"] = "certain" if certain else "to check"
+        matched += 1
+        new += save_article(db, r, r.pop("source", label), run)
+    if not error:
+        for key in state_keys:
+            previous = last_run(db, key)
+            # Do not move the date forward if --since left a gap in the coverage.
+            if previous is None or since <= previous:
+                db.execute("INSERT OR REPLACE INTO state VALUES (?, ?)", (key, today.isoformat()))
     db.commit()
-    dopisz_dziennik({"czas": uruchomienie, "baza": etykieta, "od": od, "do": dzis,
-                     "trafienia_w_bazie": info["trafienia"], "pobrane": len(rekordy),
-                     "pasujace": pasujace, "nowe": nowe, "status": blad or "OK",
-                     "zapytanie": info["zapytanie"]})
-    print(f"  {etykieta:<16} {f'od {od}' if od else 'z pliku'}   pasujących: {pasujace:>5}   nowych: {nowe:>5}"
-          + (f"\n    ! {blad}" if blad else ""))
+    append_log({"time": run, "source": label, "from": since, "to": today,
+                "hits_in_source": info["hits"], "fetched": len(records),
+                "matched": matched, "new": new, "status": error or "OK",
+                "query": info["query"]})
+    print(f"  {label:<16} {f'since {since}' if since else 'from file'}   matched: {matched:>5}   new: {new:>5}"
+          + (f"\n    ! {error}" if error else ""))
 
 
 def main():
-    p = argparse.ArgumentParser(description="Monitor nowych artykułów naukowych (RF, anteny, 4G-6G, RIS).")
-    p.add_argument("--od", type=date.fromisoformat, metavar="RRRR-MM-DD", help="szukaj od tej daty")
-    p.add_argument("--konferencje", action="store_true", help="uwzględnij materiały konferencyjne")
-    p.add_argument("--import", dest="pliki", nargs="+", type=Path, metavar="PLIK.ris",
-                   help="dołącz wyniki wyeksportowane ze strony bazy (bez wyszukiwania)")
-    p.add_argument("--wszystkie", action="store_true", help="wyeksportuj całą bazę i zakończ")
-    arg = p.parse_args()
+    p = argparse.ArgumentParser(description="Monitor of new scientific articles (RF, antennas, 4G-6G, RIS).")
+    p.add_argument("--since", type=date.fromisoformat, metavar="YYYY-MM-DD", help="search from this date")
+    p.add_argument("--conferences", action="store_true", help="include conference papers")
+    p.add_argument("--import", dest="files", nargs="+", type=Path, metavar="FILE.ris",
+                   help="add results exported from a database's website (without searching)")
+    p.add_argument("--export-all", action="store_true", help="export the whole database and exit")
+    args = p.parse_args()
 
-    wczytaj_env()
-    db = otworz_baze()
-    teraz, dzis = datetime.now(), date.today()
-    znacznik = f"{teraz:%Y-%m-%d_%H%M%S}"
-    if arg.wszystkie:
-        print(eksportuj(db, f"wszystkie_{znacznik}") or "Baza jest pusta.")
+    load_env()
+    now, today = datetime.now(), date.today()
+    if args.since and args.since > today:
+        p.error("the --since date is in the future")
+    for path in args.files or []:
+        if not path.is_file():
+            p.error(f"file not found: {path}")
+    db = open_db()
+    stamp = f"{now:%Y-%m-%d_%H%M%S}"
+    if args.export_all:
+        print(export(db, f"all_{stamp}") or "The database is empty.")
         return 0
-    if arg.od and arg.od > dzis:
-        p.error("data --od jest w przyszłości")
-    for plik in arg.pliki or []:
-        if not plik.is_file():
-            p.error(f"nie ma pliku: {plik}")
-    uruchomienie = f"{teraz:%Y-%m-%d %H:%M:%S}"
+    run = f"{now:%Y-%m-%d %H:%M:%S}"
 
-    def poczatek(stan, zakladka=DNI_ZAKLADKA):
-        poprzednio = ostatnio(db, stan)
-        return arg.od or (poprzednio - timedelta(days=zakladka) if poprzednio
-                          else dzis - timedelta(days=DNI_PIERWSZE))
+    def start_date(key, overlap=OVERLAP_DAYS):
+        previous = last_run(db, key)
+        return args.since or (previous - timedelta(days=overlap) if previous
+                              else today - timedelta(days=FIRST_RUN_DAYS))
 
-    aktywne = {n: b for n, b in BAZY.items() if not b[1] or klucz(b[1])}
-    zastepczo = [n for n in WYDAWCY_CROSSREF if n not in aktywne]
-    pominiete = [n for n in BAZY if n not in aktywne and n not in zastepczo]
-    if arg.pliki:
-        aktywne, zastepczo, pominiete = {}, [], []
-    problemy = False
-    print("Import..." if arg.pliki else "Wyszukiwanie (może potrwać kilka minut)...")
+    active = {n: s for n, s in SOURCES.items() if not s[1] or api_key(s[1])}
+    fallback = [n for n in CROSSREF_PUBLISHERS if n not in active]
+    skipped = [n for n in SOURCES if n not in active and n not in fallback]
+    if args.files:
+        active, fallback, skipped = {}, [], []
+    problems = False
+    print("Importing..." if args.files else "Searching (this may take a few minutes)...")
     try:
-        for plik in arg.pliki or []:
-            wynik = list(plik_ris(plik)), {"zapytanie": f"import: {plik.name}", "trafienia": 0}, ""
-            if not wynik[0]:
-                wynik = [], wynik[1], "brak rekordów; czy to plik w formacie RIS?"
-                problemy = True
-            wynik[1]["trafienia"] = len(wynik[0])
-            przetworz(db, plik.stem, wynik, "", dzis, uruchomienie, [], True)
-        with ThreadPoolExecutor(max_workers=len(BAZY)) as pula:
-            zadania = {}
-            for n, (funkcja, _, ufaj) in aktywne.items():
-                stan = klucz_stanu(n, arg.konferencje)
-                od = poczatek(stan, DNI_ZAKLADKA_OPENALEX if n == "OpenAlex" else DNI_ZAKLADKA)
-                zadania[n] = (pula.submit(zbierz, funkcja, od, dzis, arg.konferencje), od, stan, ufaj)
-            for n, (zadanie, od, stan, ufaj) in zadania.items():
-                wynik = zadanie.result()
-                przetworz(db, n, wynik, od, dzis, uruchomienie, [stan], ufaj)
-                if wynik[2]:
-                    problemy = True
-                    if n in WYDAWCY_CROSSREF:
-                        zastepczo.append(n)
-        if zastepczo:
-            print(f"  Przez Crossref: {', '.join(zastepczo)}")
-            stany = [klucz_stanu(f"Crossref:{n}", arg.konferencje) for n in zastepczo]
-            od = min(map(poczatek, stany))
-            wynik = zbierz(crossref, od, dzis, arg.konferencje, zastepczo)
-            przetworz(db, "Crossref", wynik, od, dzis, uruchomienie, stany, False)
-            problemy = problemy or bool(wynik[2])
-    finally:  # także po Ctrl+C: to, co zapisano w bazie, trafia do pliku
-        plik = eksportuj(db, f"nowe_{znacznik}", "dodano = ?", (uruchomienie,))
-        if pominiete:
-            print(f"  Bez klucza, do ręcznego eksportu i --import: {', '.join(pominiete)}")
-        ile = dict(db.execute("SELECT ocena, COUNT(*) FROM artykuly WHERE dodano = ? GROUP BY ocena",
-                              (uruchomienie,)).fetchall())
-        print(f"\nNowe artykuły: {sum(ile.values())} (pewne: {ile.get('pewny', 0)}, "
-              f"do sprawdzenia: {ile.get('do sprawdzenia', 0)})")
-        if plik:
-            print(f"Zapisano: {plik}\n          {plik.with_suffix('.ris')}")
+        for path in args.files or []:
+            result = list(read_ris(path)), {"query": f"import: {path.name}", "hits": 0}, ""
+            if not result[0]:
+                result = [], result[1], "no records; is this a RIS file?"
+                problems = True
+            result[1]["hits"] = len(result[0])
+            process(db, path.stem, result, "", today, run, [], True)
+        with ThreadPoolExecutor(max_workers=len(SOURCES)) as pool:
+            tasks = {}
+            for n, (function, _, trusted) in active.items():
+                key = state_key(n, args.conferences)
+                since = start_date(key, OPENALEX_OVERLAP_DAYS if n == "OpenAlex" else OVERLAP_DAYS)
+                tasks[n] = (pool.submit(collect, function, since, today, args.conferences), since, key, trusted)
+            for n, (task, since, key, trusted) in tasks.items():
+                result = task.result()
+                process(db, n, result, since, today, run, [key], trusted)
+                if result[2]:
+                    problems = True
+                    if n in CROSSREF_PUBLISHERS:
+                        fallback.append(n)
+        if fallback:
+            print(f"  Via Crossref: {', '.join(fallback)}")
+            keys = [state_key(f"Crossref:{n}", args.conferences) for n in fallback]
+            since = min(map(start_date, keys))
+            result = collect(crossref, since, today, args.conferences, fallback)
+            process(db, "Crossref", result, since, today, run, keys, False)
+            problems = problems or bool(result[2])
+    finally:  # also after Ctrl+C: whatever is in the database goes to the file
+        csv_file = export(db, f"new_{stamp}", "added = ?", (run,))
+        if skipped:
+            print(f"  No key, use a manual export and --import: {', '.join(skipped)}")
+        counts = dict(db.execute("SELECT relevance, COUNT(*) FROM articles WHERE added = ? GROUP BY relevance",
+                                 (run,)).fetchall())
+        print(f"\nNew articles: {sum(counts.values())} (certain: {counts.get('certain', 0)}, "
+              f"to check: {counts.get('to check', 0)})")
+        if csv_file:
+            print(f"Saved: {csv_file}\n       {csv_file.with_suffix('.ris')}")
         db.close()
-    return 1 if problemy else 0
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
     except KeyboardInterrupt:
-        sys.exit("\nPrzerwano.")
+        sys.exit("\nInterrupted.")
